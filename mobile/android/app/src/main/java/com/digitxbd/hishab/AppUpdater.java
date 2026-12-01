@@ -18,6 +18,7 @@ import java.util.*;
 /** Direct GitHub releases only. No account tokens or ledger data leave the phone. */
 final class AppUpdater {
     static final String REPO="https://api.github.com/repos/shahriarjahin/my-daily-hishab/releases/latest";
+    static final String WEB_LATEST="https://github.com/shahriarjahin/my-daily-hishab/releases/latest";
     private final MainActivity activity;
     private final java.util.concurrent.ExecutorService worker=java.util.concurrent.Executors.newSingleThreadExecutor();
     private boolean checking=false;
@@ -26,7 +27,9 @@ final class AppUpdater {
     void check(boolean manual){
         synchronized(this){if(checking)return;checking=true;}
         worker.execute(()->{try{
-            JSONObject release=new JSONObject(new String(read(REPO,2*1024*1024),java.nio.charset.StandardCharsets.UTF_8));
+            JSONObject release;
+            try{release=new JSONObject(new String(read(REPO,2*1024*1024),java.nio.charset.StandardCharsets.UTF_8));}
+            catch(IOException apiError){release=fallbackRelease();}
             if(release.optBoolean("draft")||release.optBoolean("prerelease"))throw new IOException("No stable release available.");
             JSONArray assets=release.getJSONArray("assets");JSONObject apk=null,checksum=null;
             for(int i=0;i<assets.length();i++){JSONObject item=assets.getJSONObject(i);String name=item.getString("name");if(name.matches("hishab-[0-9]+\\.[0-9]+\\.[0-9]+-release\\.apk"))apk=item;}
@@ -47,7 +50,8 @@ final class AppUpdater {
         activity.runOnUiThread(()->android.widget.Toast.makeText(activity,"Downloading update…",android.widget.Toast.LENGTH_LONG).show());
         worker.execute(()->{File part=new File(activity.getCacheDir(),"update.part");try{
             byte[] bytes=read(apk.getString("browser_download_url"),30*1024*1024);
-            if(bytes.length!=apk.getLong("size"))throw new IOException("Incomplete download. Try again.");
+            long expectedSize=apk.optLong("size",-1);
+            if(expectedSize>0&&bytes.length!=expectedSize)throw new IOException("Incomplete download. Try again.");
             String sum=new String(read(checksum.getString("browser_download_url"),2048),java.nio.charset.StandardCharsets.UTF_8).trim();
             String[] fields=sum.split("\\s+");if(fields.length!=2||!fields[0].matches("[a-fA-F0-9]{64}")||!fields[1].equals(apk.getString("name"))||!hex(MessageDigest.getInstance("SHA-256").digest(bytes)).equalsIgnoreCase(fields[0]))throw new IOException("Update checksum did not match. Installation blocked.");
             try(FileOutputStream out=new FileOutputStream(part)){out.write(bytes);}
@@ -72,6 +76,25 @@ final class AppUpdater {
         android.content.pm.Signature[] a=Build.VERSION.SDK_INT>=28?own.signingInfo.getApkContentsSigners():own.signatures,b=Build.VERSION.SDK_INT>=28?next.signingInfo.getApkContentsSigners():next.signatures;
         Set<String> first=new HashSet<>(),second=new HashSet<>();for(android.content.pm.Signature s:a)first.add(hex(MessageDigest.getInstance("SHA-256").digest(s.toByteArray())));for(android.content.pm.Signature s:b)second.add(hex(MessageDigest.getInstance("SHA-256").digest(s.toByteArray())));
         if(first.isEmpty()||!first.equals(second))throw new IOException("Signing certificate mismatch. Installation blocked.");
+    }
+    private static JSONObject fallbackRelease()throws Exception{
+        URL url=new URL(WEB_LATEST);
+        if(!allowed(url))throw new IOException("Update download address is not trusted.");
+        HttpsURLConnection c=(HttpsURLConnection)url.openConnection();
+        c.setConnectTimeout(12000);c.setReadTimeout(20000);c.setInstanceFollowRedirects(false);c.setRequestProperty("User-Agent","Hishab-Android-Updater");
+        String location;
+        try{int code=c.getResponseCode();if(code<300||code>=400)throw new IOException("GitHub update service returned HTTP "+code+".");location=c.getHeaderField("Location");}
+        finally{c.disconnect();}
+        if(location==null)throw new IOException("No stable release available.");
+        String tag=location.substring(location.lastIndexOf('/')+1).split("\\?")[0].trim();
+        if(!tag.matches("v?[0-9]+\\.[0-9]+\\.[0-9]+"))throw new IOException("No stable release available.");
+        String version=tag.replaceFirst("^v","");
+        String name="hishab-"+version+"-release.apk";
+        String base="https://github.com/shahriarjahin/my-daily-hishab/releases/download/"+tag+"/";
+        JSONArray assets=new JSONArray()
+            .put(new JSONObject().put("name",name).put("browser_download_url",base+name).put("size",-1))
+            .put(new JSONObject().put("name",name+".sha256").put("browser_download_url",base+name+".sha256"));
+        return new JSONObject().put("draft",false).put("prerelease",false).put("body","").put("assets",assets);
     }
     static int compareVersions(String a,String b){String[] x=a.replaceFirst("^v","").split("\\."),y=b.replaceFirst("^v","").split("\\.");for(int i=0;i<Math.max(x.length,y.length);i++){int left=i<x.length?Integer.parseInt(x[i]):0,right=i<y.length?Integer.parseInt(y[i]):0;if(left!=right)return Integer.compare(left,right);}return 0;}
     private static boolean allowed(URL u){String h=u.getHost();return "https".equals(u.getProtocol())&&u.getUserInfo()==null&&(u.getPort()==-1||u.getPort()==443)&&(h.equals("api.github.com")||h.equals("github.com")||h.equals("release-assets.githubusercontent.com")||h.equals("objects.githubusercontent.com"));}
