@@ -67,6 +67,8 @@ def statement_data(session, start: date, end: date, wallet_id: int | None):
             event(t.date, f"TX-{t.id:06d}", f"{t.description} / {t.category} / {names[t.wallet_id]}",
                   debit=t.amount if t.type == "expense" else 0, credit=t.amount if t.type == "income" else 0)
     for m in rows(session, Movement):
+        if wallet_id is None and m.from_wallet_id in selected and m.to_wallet_id in selected:
+            continue
         debit = m.amount if m.from_wallet_id in selected else 0
         credit = m.amount if m.to_wallet_id in selected else 0
         if debit or credit:
@@ -176,7 +178,12 @@ def render_statement(data, name, currency, start, end, generated):
         ("LINEABOVE",(0,-1),(-1,-1),0.8,colors.HexColor("#163d32")),
         ("LEFTPADDING",(0,0),(-1,-1),4),("RIGHTPADDING",(0,0),(-1,-1),4),
         ("TOPPADDING",(0,0),(-1,-1),7),("BOTTOMPADDING",(0,0),(-1,-1),7)]))
-    story += [ledger,Spacer(1,12),para(f"{len(data['entries'])} entries. Times use Asia/Dhaka (UTC+06:00). Transfers and loan movements are shown once. Savings reservations do not move cash.")]
+    note = (
+        "Internal wallet transfers are excluded in combined view. Loan movements are shown once. Savings reservations do not move cash."
+        if data["wallet"] == "All wallets (combined)"
+        else "Transfers and loan movements are shown once. Savings reservations do not move cash."
+    )
+    story += [ledger,Spacer(1,12),para(f"{len(data['entries'])} entries. Times use Asia/Dhaka (UTC+06:00). {note}")]
     document.build(story,onFirstPage=header,onLaterPages=header,canvasmaker=StatementCanvas)
     return out.getvalue()
 

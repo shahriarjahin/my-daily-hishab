@@ -102,6 +102,14 @@ export function buildStatement(
       });
     }
   for (const m of state.movements) {
+    if (
+      options.wallet_id == null &&
+      m.from_wallet_id != null &&
+      m.to_wallet_id != null &&
+      selected.has(m.from_wallet_id) &&
+      selected.has(m.to_wallet_id)
+    )
+      continue;
     const debit =
       m.from_wallet_id != null && selected.has(m.from_wallet_id)
         ? minor(m.amount)
