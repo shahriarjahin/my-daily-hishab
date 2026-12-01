@@ -11,13 +11,14 @@ from xml.sax.saxutils import escape
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import Response
 from sqlmodel import Session
+from reportlab.graphics.shapes import Drawing, Rect
 from reportlab.lib import colors
 from reportlab.lib.pagesizes import A4
 from reportlab.lib.styles import ParagraphStyle
 from reportlab.pdfbase import pdfmetrics
 from reportlab.pdfbase.ttfonts import TTFont
 from reportlab.pdfgen.canvas import Canvas
-from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle
+from reportlab.platypus import CondPageBreak, SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle
 
 from .api import now, local_date, require_row
 from .database import get_session
@@ -43,7 +44,7 @@ def statement_period(period: Period, start: date | None, end: date | None, today
     return start, end
 
 
-def statement_data(session, start: date, end: date, wallet_id: int | None):
+def statement_data(session, start: date, end: date, wallet_id: int | None, include_analysis: bool = True):
     wallets = rows(session, Wallet)
     if wallet_id is not None:
         require_row(session, Wallet, wallet_id)
@@ -52,9 +53,10 @@ def statement_data(session, start: date, end: date, wallet_id: int | None):
     names = {w.id: w.name for w in rows(session, Wallet)}
     events = []
     opening = Decimal(0)
-    def event(when, reference, description, debit=0, credit=0):
+    def event(when, reference, description, debit=0, credit=0, expense_category=None):
         events.append({"date": local_date(when), "reference": reference, "description": description,
-                       "debit": Decimal(str(debit)), "credit": Decimal(str(credit))})
+                       "debit": Decimal(str(debit)), "credit": Decimal(str(credit)),
+                       "expense_category": expense_category})
     for wallet in wallets:
         if wallet.created_at is None or local_date(wallet.created_at).date() < start:
             opening += Decimal(str(wallet.opening_balance))
@@ -65,7 +67,8 @@ def statement_data(session, start: date, end: date, wallet_id: int | None):
     for t in rows(session, Transaction):
         if t.wallet_id in selected:
             event(t.date, f"TX-{t.id:06d}", f"{t.description} / {t.category} / {names[t.wallet_id]}",
-                  debit=t.amount if t.type == "expense" else 0, credit=t.amount if t.type == "income" else 0)
+                  debit=t.amount if t.type == "expense" else 0, credit=t.amount if t.type == "income" else 0,
+                  expense_category=t.category if t.type == "expense" else None)
     for m in rows(session, Movement):
         if wallet_id is None and m.from_wallet_id in selected and m.to_wallet_id in selected:
             continue
@@ -75,7 +78,8 @@ def statement_data(session, start: date, end: date, wallet_id: int | None):
             source = names.get(m.from_wallet_id, "External")
             target = names.get(m.to_wallet_id, "External")
             label = "Loan repayment (expense)" if m.kind == "repayment" and m.from_wallet_id else m.kind.title()
-            event(m.date, f"MV-{m.id:06d}", f"{m.description} / {label} / {source} -> {target}", debit, credit)
+            event(m.date, f"MV-{m.id:06d}", f"{m.description} / {label} / {source} -> {target}", debit, credit,
+                  expense_category="Loan repayment" if m.kind == "repayment" and debit else None)
     events.sort(key=lambda e: (e["date"], e["reference"]))
     included = []
     for item in events:
@@ -88,10 +92,47 @@ def statement_data(session, start: date, end: date, wallet_id: int | None):
     for item in included:
         balance += item["credit"] - item["debit"]
         item["balance"] = balance
+    total_debit = sum((e["debit"] for e in included), Decimal(0))
+    total_credit = sum((e["credit"] for e in included), Decimal(0))
+    analysis = None
+    if include_analysis:
+        by_cat: dict[str, dict] = {}
+        for item in included:
+            cat = item.get("expense_category")
+            if cat and item["debit"] > 0:
+                bucket = by_cat.setdefault(cat, {"count": 0, "amount": Decimal(0)})
+                bucket["count"] += 1
+                bucket["amount"] += item["debit"]
+        sorted_cats = sorted(by_cat.items(), key=lambda kv: (-kv[1]["amount"], kv[0]))
+        total_cat = sum((v["amount"] for _, v in sorted_cats), Decimal(0))
+        if len(sorted_cats) > 10:
+            rest_count = sum(v["count"] for _, v in sorted_cats[9:])
+            rest_amt = sum((v["amount"] for _, v in sorted_cats[9:]), Decimal(0))
+            sorted_cats = [*sorted_cats[:9], ("Other categories", {"count": rest_count, "amount": rest_amt})]
+        max_cat = max((v["amount"] for _, v in sorted_cats), default=Decimal(0))
+        net_flow = total_credit - total_debit
+        savings_rate = f"{(net_flow / total_credit * Decimal(100)):.1f}%" if total_credit > 0 else "—"
+        analysis = {
+            "net_flow": net_flow,
+            "savings_rate": savings_rate,
+            "total_income": total_credit,
+            "total_expense": total_debit,
+            "categories": [
+                {
+                    "name": name,
+                    "count": info["count"],
+                    "amount": info["amount"],
+                    "share": f"{(info['amount'] / total_cat * Decimal(100)):.1f}%" if total_cat > 0 else "0.0%",
+                    "ratio": float(info["amount"] / max_cat) if max_cat > 0 else 0.0,
+                }
+                for name, info in sorted_cats
+            ],
+        }
     return {"wallet": wallets[0].name if wallet_id is not None else "All wallets (combined)",
             "opening": opening, "closing": balance, "entries": included,
-            "debit": sum((e["debit"] for e in included), Decimal(0)),
-            "credit": sum((e["credit"] for e in included), Decimal(0))}
+            "debit": total_debit,
+            "credit": total_credit,
+            "analysis": analysis}
 
 
 @lru_cache(maxsize=1)
@@ -184,16 +225,69 @@ def render_statement(data, name, currency, start, end, generated):
         else "Transfers and loan movements are shown once. Savings reservations do not move cash."
     )
     story += [ledger,Spacer(1,12),para(f"{len(data['entries'])} entries. Times use Asia/Dhaka (UTC+06:00). {note}")]
+    analysis = data.get("analysis")
+    if analysis:
+        def hbar(ratio: float, bar_width: float = 110.0, fill_hex: str = "#163d32"):
+            d = Drawing(bar_width, 9)
+            d.add(Rect(0, 1, bar_width, 7, fillColor=colors.HexColor("#e3ebe7"), strokeWidth=0))
+            fill_w = max(2.0, bar_width * max(0.0, min(1.0, ratio))) if ratio > 0 else 0.0
+            if fill_w > 0:
+                d.add(Rect(0, 1, fill_w, 7, fillColor=colors.HexColor(fill_hex), strokeWidth=0))
+            return d
+
+        story += [CondPageBreak(170), Spacer(1, 16), para("PERIOD ANALYSIS — NET CASH FLOW &amp; CATEGORIES", bold), Spacer(1, 8)]
+        net_sign = "+" if analysis["net_flow"] > 0 else ""
+        cash_box = Table([
+            [para("Money in (credit)", bold), para("Money out (debit)", bold), para("Net cash flow", bold), para("Net rate", bold)],
+            [para(number(analysis["total_income"]), bold), para(number(analysis["total_expense"]), bold),
+             para(f"{net_sign}{number(analysis['net_flow'])}", bold), para(analysis["savings_rate"], bold)],
+        ], colWidths=[width / 4] * 4)
+        cash_box.setStyle(TableStyle([("BACKGROUND", (0, 0), (-1, -1), colors.HexColor("#edf4f0")),
+                                      ("TOPPADDING", (0, 0), (-1, -1), 7), ("BOTTOMPADDING", (0, 0), (-1, -1), 7)]))
+        max_flow = max(analysis["total_income"], analysis["total_expense"], Decimal(0))
+        in_ratio = float(analysis["total_income"] / max_flow) if max_flow > 0 else 0.0
+        out_ratio = float(analysis["total_expense"] / max_flow) if max_flow > 0 else 0.0
+        flow_bars = Table([
+            [para("Money in", bold), hbar(in_ratio, width - 170, "#163d32"), para(number(analysis["total_income"]), right)],
+            [para("Money out", bold), hbar(out_ratio, width - 170, "#b45309"), para(number(analysis["total_expense"]), right)],
+        ], colWidths=[76, width - 166, 90], hAlign="LEFT")
+        flow_bars.setStyle(TableStyle([("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+                                       ("TOPPADDING", (0, 0), (-1, -1), 4), ("BOTTOMPADDING", (0, 0), (-1, -1), 4)]))
+        story += [cash_box, Spacer(1, 8), flow_bars, Spacer(1, 10)]
+        if analysis["categories"]:
+            cat_rows = [[para(h, bold) for h in ["Expense category", "Entries", "Amount", "Share", "Distribution"]]]
+            for item in analysis["categories"]:
+                cat_rows.append([
+                    para(item["name"]),
+                    para(str(item["count"]), right),
+                    para(number(item["amount"]), right),
+                    para(item["share"], right),
+                    hbar(item["ratio"], 120.0, "#163d32"),
+                ])
+            cat_table = Table(cat_rows, colWidths=[width - 44 - 72 - 48 - 130, 44, 72, 48, 130], repeatRows=1, hAlign="LEFT")
+            cat_table.setStyle(TableStyle([
+                ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+                ("LINEABOVE", (0, 0), (-1, 0), 1, colors.HexColor("#163d32")),
+                ("LINEBELOW", (0, 0), (-1, 0), 1, colors.HexColor("#163d32")),
+                ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, colors.HexColor("#f7f9f8")]),
+                ("LEFTPADDING", (0, 0), (-1, -1), 4), ("RIGHTPADDING", (0, 0), (-1, -1), 4),
+                ("TOPPADDING", (0, 0), (-1, -1), 6), ("BOTTOMPADDING", (0, 0), (-1, -1), 6),
+            ]))
+            story.append(cat_table)
+        else:
+            story.append(para("No expense categories recorded in this period."))
     document.build(story,onFirstPage=header,onLaterPages=header,canvasmaker=StatementCanvas)
     return out.getvalue()
 
 
 @router.get("/pdf")
 def download_statement(period: Period = "1", start: date | None = None, end: date | None = None,
-                       wallet_id: int | None = Query(default=None, gt=0), session: Session = Depends(get_session)):
+                       wallet_id: int | None = Query(default=None, gt=0),
+                       include_analysis: bool = True,
+                       session: Session = Depends(get_session)):
     generated = now()
     start, end = statement_period(period,start,end,generated.date())
-    data = statement_data(session,start,end,wallet_id)
+    data = statement_data(session,start,end,wallet_id,include_analysis=include_analysis)
     settings = session.get(AppSetting,1) or AppSetting()
     result = render_statement(data,settings.name,settings.currency,start,end,generated)
     return Response(result,media_type="application/pdf",headers={"Content-Disposition":

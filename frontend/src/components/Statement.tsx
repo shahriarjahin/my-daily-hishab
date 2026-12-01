@@ -12,6 +12,7 @@ export function Statement({ close }: { close: () => void }) {
     [wallet, setWallet] = useState("");
   const [from, setFrom] = useState(today.slice(0, 7) + "-01"),
     [to, setTo] = useState(today);
+  const [includeAnalysis, setIncludeAnalysis] = useState(true);
   const [busy, setBusy] = useState(false),
     [error, setError] = useState("");
   return (
@@ -30,11 +31,15 @@ export function Statement({ close }: { close: () => void }) {
                   start: from,
                   end: to,
                   wallet_id: wallet ? Number(wallet) : undefined,
+                  include_analysis: includeAnalysis,
                 }),
               );
               return;
             }
-            const query = new URLSearchParams({ period });
+            const query = new URLSearchParams({
+              period,
+              include_analysis: String(includeAnalysis),
+            });
             if (wallet) query.set("wallet_id", wallet);
             if (period === "custom") {
               query.set("start", from);
@@ -135,6 +140,14 @@ export function Statement({ close }: { close: () => void }) {
             </>
           )}
         </div>
+        <label className="settings-row">
+          {t("Include category breakdown & net cash flow analysis")}
+          <input
+            type="checkbox"
+            checked={includeAnalysis}
+            onChange={(e) => setIncludeAnalysis(e.target.checked)}
+          />
+        </label>
         <ErrorMessage message={error} />
         <div className="form-actions">
           <Button secondary onClick={close}>

@@ -5,6 +5,7 @@ export interface StatementOptions {
   start?: string;
   end?: string;
   wallet_id?: number;
+  include_analysis?: boolean;
 }
 const validDate = (value: string) =>
   /^\d{4}-\d{2}-\d{2}$/.test(value) &&
@@ -74,6 +75,7 @@ export function buildStatement(
     description: string;
     debit: bigint;
     credit: bigint;
+    expenseCategory?: string;
   }[] = [];
   let opening = 0n;
   for (const w of wallets) {
@@ -99,6 +101,7 @@ export function buildStatement(
         ),
         debit: t.type === "expense" ? minor(t.amount) : 0n,
         credit: t.type === "income" ? minor(t.amount) : 0n,
+        expenseCategory: t.type === "expense" ? t.category : undefined,
       });
     }
   for (const m of state.movements) {
@@ -130,6 +133,8 @@ export function buildStatement(
         ].join(" / "),
         debit,
         credit,
+        expenseCategory:
+          m.kind === "repayment" && debit > 0n ? "Loan repayment" : undefined,
       });
   }
   events.sort(
@@ -140,6 +145,7 @@ export function buildStatement(
   let balance = opening,
     debits = 0n,
     credits = 0n;
+  const byCategory = new Map<string, { count: number; total: bigint }>();
   const rows = [];
   for (const entry of events) {
     const date = day(entry.date);
@@ -152,6 +158,15 @@ export function buildStatement(
     balance += entry.credit - entry.debit;
     debits += entry.debit;
     credits += entry.credit;
+    if (entry.expenseCategory && entry.debit > 0n) {
+      const prev = byCategory.get(entry.expenseCategory);
+      if (prev) {
+        prev.count += 1;
+        prev.total += entry.debit;
+      } else {
+        byCategory.set(entry.expenseCategory, { count: 1, total: entry.debit });
+      }
+    }
     rows.push({
       date: date + "\n" + time(entry.date),
       reference: entry.reference,
@@ -160,6 +175,70 @@ export function buildStatement(
       credit: amount(entry.credit),
       balance: amount(balance),
     });
+  }
+  const includeAnalysis = options.include_analysis ?? true;
+  let analysis:
+    | {
+        net_flow: string;
+        savings_rate: string;
+        total_income: string;
+        total_expense: string;
+        categories: {
+          name: string;
+          count: number;
+          amount: string;
+          share: string;
+          ratio: number;
+        }[];
+      }
+    | undefined;
+  if (includeAnalysis) {
+    const sorted = [...byCategory.entries()].sort((a, b) =>
+      b[1].total > a[1].total ? 1 : b[1].total < a[1].total ? -1 : 0,
+    );
+    const totalExpense = sorted.reduce((acc, [, v]) => acc + v.total, 0n);
+    const capped =
+      sorted.length > 10
+        ? [
+            ...sorted.slice(0, 9),
+            [
+              "Other categories",
+              sorted.slice(9).reduce(
+                (acc, [, v]) => ({
+                  count: acc.count + v.count,
+                  total: acc.total + v.total,
+                }),
+                { count: 0, total: 0n },
+              ),
+            ] as [string, { count: number; total: bigint }],
+          ]
+        : sorted;
+    const maxCat = capped.reduce(
+      (m, [, v]) => (v.total > m ? v.total : m),
+      0n,
+    );
+    const net = credits - debits;
+    const rate =
+      credits > 0n
+        ? ((Number(net) / Number(credits)) * 100).toFixed(1) + "%"
+        : "—";
+    analysis = {
+      net_flow: amount(net),
+      savings_rate: rate,
+      total_income: amount(credits),
+      total_expense: amount(debits),
+      categories: capped.map(([name, info]) => ({
+        name,
+        count: info.count,
+        amount: amount(info.total),
+        share:
+          totalExpense > 0n
+            ? ((Number(info.total) / Number(totalExpense)) * 100).toFixed(1) +
+              "%"
+            : "0.0%",
+        ratio: maxCat > 0n ? Number(info.total) / Number(maxCat) : 0,
+      })),
+    };
   }
   return {
     name: state.settings.name || "Hishab user",
@@ -174,5 +253,6 @@ export function buildStatement(
     debit: amount(debits),
     credit: amount(credits),
     rows,
+    ...(analysis ? { analysis } : {}),
   };
 }

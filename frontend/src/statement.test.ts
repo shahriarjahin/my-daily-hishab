@@ -46,6 +46,15 @@ it("matches wallet cash exactly and does not count derived repayment expenses tw
   expect(output.debit).toBe("100.00");
   expect(output.credit).toBe("500.00");
   expect(output.rows).toHaveLength(2);
+  expect(output.analysis?.net_flow).toBe("400.00");
+  expect(output.analysis?.savings_rate).toBe("80.0%");
+  expect(output.analysis?.categories[0].name).toBe("Loan repayment");
+  const withoutAnalysis = buildStatement(
+    state,
+    { period: "custom", start: "2026-09-01", end: "2026-12-31", include_analysis: false },
+    "2026-12-31",
+  );
+  expect(withoutAnalysis.analysis).toBeUndefined();
   const wallet = buildStatement(
     state,
     { period: "custom", start: "2026-09-01", end: "2026-12-31", wallet_id: 1 },
